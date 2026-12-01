@@ -38,6 +38,18 @@ class SocketService {
   final _connectionStatusController = StreamController<bool>.broadcast();
   final Map<String, IsolateMessage> _transferStartMessages = {};
   final Map<String, IsolateMessage> _transferLatestMessages = {};
+
+  /// 已经结束的文件 id（完成、失败、拒绝或取消），用来判断一次请求是否结束。
+  final Set<String> _settledFileIds = {};
+
+  /// 一个文件请求走到这些状态后不会再有后续消息。
+  static const Set<String> _terminalStatuses = {
+    'completed',
+    'send_complete',
+    'transfer_declined',
+    'transfer_cancelled',
+    'error',
+  };
   IsolateMessage? _connectedPeerInfo;
   Stream<IsolateMessage> get messageStream => _messageStreamController.stream;
   Stream<bool> get connectionStatusStream => _connectionStatusController.stream;
@@ -133,6 +145,7 @@ class SocketService {
     _disconnectRequested = false;
     _transferStartMessages.clear();
     _transferLatestMessages.clear();
+    _settledFileIds.clear();
     _connectedPeerInfo = null;
     _setConnectionEstablished(false);
 
@@ -611,13 +624,36 @@ class SocketService {
         'status': 'transfer_cancelled',
         'fileId': entry.key,
       };
+      // 取消帧本身不带文件 id，不会再收到逐文件消息；这里补记结束标记，
+      // 否则这笔请求永远算“进行中”，下一次请求开始时不会清空记录。
+      _settledFileIds.add(entry.key);
     }
+  }
+
+  /// 当前记录里的请求是否已经全部结束。
+  ///
+  /// 分享页打开时按记录重放卡片；只有上一次请求完全结束，新请求才能覆盖记录，
+  /// 否则进行中的传输会从重放里消失。
+  bool _requestSettled() {
+    if (_transferStartMessages.isEmpty) {
+      return true;
+    }
+    for (final fileId in _transferStartMessages.keys) {
+      if (!_settledFileIds.contains(fileId)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /// 记录一次文件请求的开始状态，供批准页在构建时查询请求是否已被处理。
   ///
   /// 批量请求的 start 没有顶层 fileId，文件 id 在 files 列表里；按列表里的每个
   /// id 分别记录，批量请求才能和单个文件一样按 id 查到请求状态。
+  ///
+  /// 记录只保留当前请求：上一次请求全部结束时先清空，避免同一连接里多次接收后
+  /// 分享页重放出历次请求的文件、把列表越积越长。进行中的请求不清，保证重放
+  /// 还能重建正在传输的卡片。
   void _recordOfferStart(IsolateMessage message, {required String? fileId}) {
     final startMessage = Map<String, dynamic>.from(message);
     final fileIds = <String>{};
@@ -635,6 +671,12 @@ class SocketService {
       }
     }
 
+    if (_requestSettled()) {
+      _transferStartMessages.clear();
+      _transferLatestMessages.clear();
+      _settledFileIds.clear();
+    }
+
     for (final id in fileIds) {
       _transferStartMessages[id] = startMessage;
       _transferLatestMessages.remove(id);
@@ -645,6 +687,11 @@ class SocketService {
     final status = message['status'] ?? message['command'];
     if (status == 'offer_cancelled_by_sender') {
       _markPendingIncomingOffersCancelled();
+    }
+    if (status == 'outgoing_offer_cancelled' ||
+        status == 'offer_cancelled_by_sender') {
+      // 取消帧不带文件 id，取消的是整笔请求；标记结束，下一次请求开始才能覆盖记录。
+      _settledFileIds.addAll(_transferStartMessages.keys);
     }
     if (status == 'peer_info') {
       _connectedPeerInfo = Map<String, dynamic>.from(message);
@@ -664,6 +711,11 @@ class SocketService {
             status == 'transfer_declined' ||
             status == 'transfer_cancelled')) {
       _transferLatestMessages[fileId] = Map<String, dynamic>.from(message);
+    }
+    // 失败（非致命 error）不进 _transferLatestMessages：重放错误会再弹一次提示；
+    // 但请求确实结束了，需要记下来，下一次请求开始时才能覆盖记录。
+    if (fileId != null && _terminalStatuses.contains(status)) {
+      _settledFileIds.add(fileId);
     }
 
     _messageStreamController.add(message);
