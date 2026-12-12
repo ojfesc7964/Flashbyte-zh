@@ -6,6 +6,7 @@ Kept in sync with the Chinese [`CHANGELOG.md`](CHANGELOG.md). The release workfl
 
 ## Unreleased
 
+- Added: per-file acceptance for batch receives; the bottom bar and notification "Accept all / Decline all" still act on the whole batch
 - Removed: receiving files that other apps share to Flashbyte. The Android share intents and the iOS share extension are gone, so the app no longer appears in the system share sheet; files can only be picked from inside the app (file, folder or clipboard). `receive_sharing_intent` is dropped with it
 - Docs: `FORK.md` / `FORK-en.md` merged into `README.md` / `README-en.md`, both READMEs rewritten with a full comparison against upstream
 - Docs: this changelog rewritten to describe the fork's own delta
