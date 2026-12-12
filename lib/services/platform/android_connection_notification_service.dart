@@ -789,26 +789,23 @@ class AndroidConnectionNotificationService with WidgetsBindingObserver {
     _syncForegroundService();
   }
 
-  /// 请求被接受/拒绝/取消时同步通知状态；批量请求的首个文件结束时清整组。
+  /// 请求被接受/拒绝/取消时同步通知状态；批量请求按文件逐个移除，
+  /// 全部文件都决定后才收起“待批准”通知。
   void _resolveOffer(Map<String, dynamic> message) {
+    final status = message['status'];
     final fileId = message['fileId'] as String?;
-    final accepted = message['status'] == 'transfer_accepted';
+    final accepted = status == 'transfer_accepted';
     if (accepted) {
       _foregroundServiceKeepAlive = true;
-    } else if (message['status'] == 'transfer_declined' ||
-        message['status'] == 'transfer_cancelled') {
+    } else if (status == 'transfer_declined' ||
+        status == 'transfer_cancelled') {
       _foregroundServiceKeepAlive = false;
     }
-    if (fileId != null &&
-        _pendingBatchIds.isNotEmpty &&
-        fileId == _pendingBatchIds.first) {
-      if (accepted) {
-        _activeBatchIds
-          ..clear()
-          ..addAll(_pendingBatchIds);
+    if (fileId != null && _pendingBatchIds.contains(fileId)) {
+      _pendingBatchIds.remove(fileId);
+      if (accepted && !_activeBatchIds.contains(fileId)) {
+        _activeBatchIds.add(fileId);
       }
-      _clearPendingOfferGroup();
-      return;
     }
     _handleOfferResolved(message);
   }
