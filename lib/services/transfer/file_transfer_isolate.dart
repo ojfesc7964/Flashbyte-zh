@@ -359,6 +359,11 @@ void fileReceiverIsolate(List<Object> args) {
                     'fileId': fileId,
                   });
                 },
+                onFileSettled: (fileId) {
+                  acceptedTransfers.remove(fileId);
+                  declinedTransfers.remove(fileId);
+                  remotelyCancelledTransfers.remove(fileId);
+                },
               );
             }
             if (sendingFileId != null) {
@@ -913,6 +918,7 @@ Future<String?> _sendBatchCommand(
   required bool Function(String fileId) shouldAcceptTransfer,
   required bool Function(String fileId) shouldDeclineTransfer,
   required int Function(String fileId) resumeOffsetFor,
+  required void Function(String fileId) onFileSettled,
   Future<void> Function(String fileId)? onPaused,
 }) async {
   final fileEntries = <_FileEntry>[];
@@ -1019,9 +1025,7 @@ Future<String?> _sendBatchCommand(
       for (final fileId in dropped) {
         final entry = pending.remove(fileId);
         await entry?.source.dispose();
-        acceptedTransfers.remove(fileId);
-        declinedTransfers.remove(fileId);
-        remotelyCancelledTransfers.remove(fileId);
+        onFileSettled(fileId);
       }
       if (pending.isEmpty) {
         break;
@@ -1056,9 +1060,7 @@ Future<String?> _sendBatchCommand(
         );
       } finally {
         await entry.source.dispose();
-        acceptedTransfers.remove(readyId);
-        declinedTransfers.remove(readyId);
-        remotelyCancelledTransfers.remove(readyId);
+        onFileSettled(readyId);
       }
 
       if (pending.isEmpty &&
