@@ -270,6 +270,8 @@ class _TcpChatPageState extends State<TcpChatPage> {
             break;
           case 'transfer_cancelled':
           case 'transfer_declined':
+          case 'transfer_failed':
+            // 单个文件的取消、拒绝或本地读取失败都只结束该文件。
             _handleRequestCancelled(message['fileId'] as String?);
             break;
           case 'transfer_cancel_ready':
@@ -678,14 +680,29 @@ class _TcpChatPageState extends State<TcpChatPage> {
 
   /// 底部按键只处理批量请求；单文件的暂停/取消/接收都在文件卡片上。
   ///
-  /// - 多文件等待接收：发送方“全部取消”，接收方“全部接收 / 全部拒绝”。
-  /// - 多文件正在传输：双方“全部暂停（全部继续）/ 全部取消”。
+  /// - 还有待决定的文件：接收方“全部接收 / 全部拒绝”。
+  /// - 没有待决定文件，但仍有排队/传输中的文件：双方“全部暂停（全部继续）/ 全部取消”。
+  /// - 发送方等待批准：只显示“全部取消”。
   Widget? _buildRequestControls() {
     if (!_requestBusy || !_requestIsMulti) {
       return null;
     }
     final l10n = AppLocalizations.of(context);
-    if (_requestInTransfer) {
+    if (_requestIsReceiver && _requestHasUndecided) {
+      return _requestButtonRow([
+        _requestPrimaryButton(
+          icon: Icons.download_rounded,
+          label: l10n.acceptAll,
+          onPressed: _acceptAllRequest,
+        ),
+        _requestSecondaryButton(
+          icon: Icons.block_rounded,
+          label: l10n.declineAll,
+          onPressed: _declineAllRequest,
+        ),
+      ]);
+    }
+    if (_requestIsReceiver || _requestInTransfer) {
       // 暂停状态由页面记录（排队文件也计入暂停），不再从卡片状态反推。
       final allPaused = _requestPaused;
       // 对方暂停时本端不能继续，按键置灰；本端暂停时显示“全部继续”。
@@ -701,20 +718,6 @@ class _TcpChatPageState extends State<TcpChatPage> {
           icon: Icons.close_rounded,
           label: l10n.cancelAll,
           onPressed: _cancelAllTransfers,
-        ),
-      ]);
-    }
-    if (_requestIsReceiver) {
-      return _requestButtonRow([
-        _requestPrimaryButton(
-          icon: Icons.download_rounded,
-          label: l10n.acceptAll,
-          onPressed: _acceptAllRequest,
-        ),
-        _requestSecondaryButton(
-          icon: Icons.block_rounded,
-          label: l10n.declineAll,
-          onPressed: _declineAllRequest,
         ),
       ]);
     }
@@ -992,7 +995,7 @@ class _TcpChatPageState extends State<TcpChatPage> {
         : pickedFile.path;
   }
 
-  /// 一个文件走单文件请求；多个文件合成一次批量请求，接收方一次批准整批。
+  /// 一个文件走单文件请求；多个文件合成一次批量请求，接收方可整批或逐个接收。
   Future<void> _sendLocations(List<String> locations) async {
     if (locations.isEmpty) {
       return;
@@ -1626,27 +1629,10 @@ class _TcpChatPageState extends State<TcpChatPage> {
     SocketService.instance.cancelTransfer(fileId);
   }
 
-  /// 取消排队中的单个文件。
-  ///
-  /// 只有在整批还没开始（第一个文件仍是 pending/queued）时，取消第一个文件才
-  /// 等同于取消整批；一旦第一个文件已经开始传输，其余文件都只取消自己。
+  /// 取消排队中的单个文件；同批其它文件继续等待或传输。
   void _cancelQueuedFile(String uuid) {
     final widget = _widgetFor(uuid);
     if (widget == null) {
-      return;
-    }
-    final headId = _requestFileIds.isEmpty ? null : _requestFileIds.first;
-    final head = headId == null ? null : _widgetFor(headId);
-    final headNotStarted =
-        head != null &&
-        (head.status == TransferStatus.pending ||
-            head.status == TransferStatus.queued);
-    if (uuid == headId && headNotStarted) {
-      if (_requestIsReceiver) {
-        _declineAllRequest();
-      } else {
-        _cancelRequest();
-      }
       return;
     }
     _cancelTransfer(uuid, isReceived: widget.isReceived);
@@ -1753,6 +1739,11 @@ class _TcpChatPageState extends State<TcpChatPage> {
         widget.status == TransferStatus.queued,
   );
 
+  /// 还有文件没被接收方决定（接收 / 拒绝），底部应继续提供整批决定按键。
+  bool get _requestHasUndecided => _requestWidgets.any(
+    (widget) => widget.status == TransferStatus.pending,
+  );
+
   bool get _requestBusy => _requestHasPending || _requestHasActive;
 
   bool get _requestIsMulti =>
@@ -1761,7 +1752,7 @@ class _TcpChatPageState extends State<TcpChatPage> {
   bool get _requestIsReceiver =>
       _requestWidgets.isNotEmpty && _requestWidgets.first.isReceived;
 
-  /// 请求里第一个待接收/待批准的文件；批量请求用它代表整批。
+  /// 请求里第一个待接收/待批准的文件；批量请求用它做整批的兜底 id。
   String? get _pendingRequestFileId {
     for (final widget in _requestWidgets) {
       if (widget.status == TransferStatus.pending ||
@@ -1804,7 +1795,8 @@ class _TcpChatPageState extends State<TcpChatPage> {
     });
   }
 
-  /// 会话页里直接收到批量请求（file_batch）时，为整批建卡片并等待“全部接收”。
+  /// 会话页里直接收到批量请求（file_batch）时，为整批建卡片；
+  /// 每张卡片可单独接收/拒绝，底部按键作用于整批。
   Future<void> _acceptIfAutoReceive(String fileId) async {
     if (await AppSettings.getAutoReceive()) {
       SocketService.instance.acceptTransfer(fileId);
@@ -1852,7 +1844,7 @@ class _TcpChatPageState extends State<TcpChatPage> {
       if (_hasTransferWidget(fileId)) {
         continue;
       }
-      // 批量请求的每张卡片都提供“接收/拒绝”，点哪一张都作用于整批。
+      // 每张卡片的“接收/拒绝”只作用于该文件；底部“全部接收/全部拒绝”才作用于整批。
       addFileWidget(
         filePath: '',
         fileName: (file['fileName'] as String?) ?? '',
@@ -1861,8 +1853,8 @@ class _TcpChatPageState extends State<TcpChatPage> {
         isReceived: true,
         clipboard: file['clipboard'] == true,
         status: TransferStatus.pending,
-        onAccept: _acceptAllRequest,
-        onDecline: _declineAllRequest,
+        onAccept: () => _acceptFile(fileId),
+        onDecline: () => _declineFile(fileId),
       );
       addedAny = true;
     }
@@ -1871,54 +1863,82 @@ class _TcpChatPageState extends State<TcpChatPage> {
     }
   }
 
-  /// 请求被拒绝或被取消：批量请求的第一个文件结束即视为整批结束。
+  /// 单个文件被拒绝或被取消：只结束这一张卡片，其余文件继续等待/传输。
   void _handleRequestCancelled(String? fileId) {
     if (fileId == null) {
       return;
     }
     _updateTransferStatus(fileId, TransferStatus.cancelled);
-    final firstId = _requestFileIds.isEmpty ? null : _requestFileIds.first;
-    if (_requestIsMulti && firstId == fileId) {
-      _cancelRequestCards();
-      return;
-    }
     _finishRequestIfSettled();
   }
 
-  /// 接收方“全部接收”：接受批量请求的第一个文件，发送方随后依次发送整批。
+  /// 接收单个文件：只让对端发送这一份，其余卡片保持待接收。
+  void _acceptFile(String fileId) {
+    final widget = _widgetFor(fileId);
+    if (widget == null || widget.status != TransferStatus.pending) {
+      return;
+    }
+    _requestAccepted = true;
+    _updateTransferStatus(fileId, TransferStatus.queued);
+    SocketService.instance.acceptTransfer(fileId);
+  }
+
+  /// 拒绝单个文件：只结束这一张卡片，不影响同批其它文件。
+  void _declineFile(String fileId) {
+    final widget = _widgetFor(fileId);
+    if (widget == null || widget.status != TransferStatus.pending) {
+      return;
+    }
+    SocketService.instance.declineTransfer(fileId);
+    _updateTransferStatus(fileId, TransferStatus.cancelled);
+    _finishRequestIfSettled();
+  }
+
+  /// 接收方“全部接收”：接受所有还在等待决定的文件，已决定的文件不重复下发。
   void _acceptAllRequest() {
-    final fileId = _pendingRequestFileId;
-    if (fileId == null) {
+    final pendingIds = [
+      for (final widget in _requestWidgets)
+        if (widget.status == TransferStatus.pending) widget.uuid,
+    ];
+    final targets = pendingIds.isNotEmpty
+        ? pendingIds
+        : [
+            for (final widget in _requestWidgets)
+              if (widget.status == TransferStatus.queued) widget.uuid,
+          ];
+    if (targets.isEmpty) {
       return;
     }
     setState(() {
       _requestAccepted = true;
     });
     // 其余待接收卡片转为排队，避免接受后还能重复点“接收”。
-    for (final widget in _requestWidgets) {
-      if (widget.status == TransferStatus.pending) {
-        _updateTransferStatus(widget.uuid, TransferStatus.queued);
-      }
+    for (final fileId in pendingIds) {
+      _updateTransferStatus(fileId, TransferStatus.queued);
     }
-    final ids = _requestFileIds.isEmpty
-        ? <String>[fileId]
-        : List<String>.of(_requestFileIds);
-    SocketService.instance.acceptTransfers(ids);
+    SocketService.instance.acceptTransfers(targets);
   }
 
-  /// 接收方“全部拒绝”：逐个拒绝整批文件，发送方随之放弃整批。
+  /// 接收方“全部拒绝”：拒绝所有还没决定的文件；已接受/传输中的文件不受影响。
   void _declineAllRequest() {
-    final fileIds = [
+    final pendingIds = [
       for (final widget in _requestWidgets)
-        if (widget.status == TransferStatus.pending ||
-            widget.status == TransferStatus.queued)
-          widget.uuid,
+        if (widget.status == TransferStatus.pending) widget.uuid,
     ];
-    final targets = fileIds.isEmpty ? _requestFileIds : fileIds;
+    final targets = pendingIds.isNotEmpty
+        ? pendingIds
+        : [
+            for (final widget in _requestWidgets)
+              if (widget.status == TransferStatus.queued) widget.uuid,
+          ];
+    if (targets.isEmpty) {
+      return;
+    }
     for (final fileId in targets) {
       SocketService.instance.declineTransfer(fileId);
+      _updateTransferStatus(fileId, TransferStatus.cancelled);
     }
-    _cancelRequestCards();
+    _finishRequestIfSettled();
   }
 
   /// 发送方“全部取消”：结束当前请求，整批随之作废。
