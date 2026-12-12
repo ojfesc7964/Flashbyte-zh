@@ -20,7 +20,6 @@ import 'package:uuid/uuid.dart';
 // callbacks through every socket connection.
 final _sendingFileSizes = <String, int>{};
 final _resumeOffsets = <String, int>{};
-final _batchFileIds = <String>{};
 
 /// 读取源提前结束或大小不一致：重试同一个文件也不会变好，按永久失败处理。
 class _SourceReadException implements Exception {
@@ -573,22 +572,17 @@ void fileReceiverIsolate(List<Object> args) {
     } else if (command['command'] == 'accept_transfer') {
       final fileId = command['fileId'] as String?;
       if (fileId != null) {
-        final targets = _batchFileIds.contains(fileId)
-            ? List<String>.of(_batchFileIds)
-            : <String>[fileId];
-        for (final target in targets) {
-          acceptedTransfers.add(target);
-          declinedTransfers.remove(target);
-          await core.sendSocketFrame(clientSocket, {
-            'type': 'file_transfer_accept',
-            'fileId': target,
-            'offset': _resumeOffsets[target] ?? 0,
-          });
-          toUiSendPort.send({
-            'status': 'transfer_accepted',
-            'fileId': target,
-          });
-        }
+        acceptedTransfers.add(fileId);
+        declinedTransfers.remove(fileId);
+        await core.sendSocketFrame(clientSocket, {
+          'type': 'file_transfer_accept',
+          'fileId': fileId,
+          'offset': _resumeOffsets[fileId] ?? 0,
+        });
+        toUiSendPort.send({
+          'status': 'transfer_accepted',
+          'fileId': fileId,
+        });
         return;
       }
     } else if (command['command'] == 'accept_transfers') {
@@ -1005,152 +999,185 @@ Future<String?> _sendBatchCommand(
   }
 
   final firstFileId = fileEntries.first.header['uuid'] as String;
+  final pending = <String, _FileEntry>{
+    for (final entry in fileEntries) entry.header['uuid'] as String: entry,
+  };
+  var sentAny = false;
+
   try {
-    while (!shouldCancel() &&
-        !shouldCancelTransfer(firstFileId) &&
-        !shouldDeclineTransfer(firstFileId) &&
-        !shouldAcceptTransfer(firstFileId)) {
-      await Future<void>.delayed(const Duration(milliseconds: 120));
-    }
-    if (shouldCancel() ||
-        shouldCancelTransfer(firstFileId) ||
-        shouldDeclineTransfer(firstFileId)) {
-      throw const core.TransferCancelled();
-    }
-
-    for (final entry in fileEntries) {
-      final fileId = entry.header['uuid'] as String;
-      final fileSize = entry.header['size'] as int;
-      final isFirst = entry == fileEntries.first;
-      final isLast = entry == fileEntries.last;
-
-      if (!isFirst) {
-        await Future<void>.delayed(const Duration(milliseconds: 50));
-      }
-
-      // 用户可能在这一批还没轮到这个文件时就单独取消了它：此时不要发 file_start，
-      // 也不要再读盘，直接跳过并通知界面收尾。
-      if (shouldCancelTransfer(fileId)) {
-        await entry.source.dispose();
-        toUiSendPort.send({'status': 'transfer_cancelled', 'fileId': fileId});
-        if (isLast) {
-          toUiSendPort.send({
-            'status': 'transfer_cancel_ready',
-            'fileId': fileId,
-          });
-        }
-        continue;
-      }
-
-      final startOffset = resumeOffsetFor(fileId).clamp(0, fileSize).toInt();
-
-      toUiSendPort.send({
-        'status': 'send_start',
-        'fileId': fileId,
-        'fileName': entry.header['name'],
-        'fileSize': entry.header['size'],
-        'filePath': entry.filePath,
-        'resumeOffset': startOffset,
-        'pendingAcceptance': false,
-        'isBatch': true,
-      });
-
-      await core.sendSocketFrame(clientSocket, {
-        'type': 'file_start',
-        'uuid': fileId,
-        'name': entry.header['name'],
-        'size': entry.header['size'],
-        'offset': startOffset,
-        'resumeKey': entry.resumeKey,
-      });
-
-      var fileCancelled = false;
-      try {
-        await _sendFileSequentially(
-          fileId: fileId,
-          file: entry.source.file,
-          chunks: entry.source.chunks,
-          fileSize: entry.header['size'] as int,
-          startOffset: startOffset,
-          clientSocket: clientSocket,
-          shouldCancel: shouldCancel,
-          shouldPauseTransfer: shouldPauseTransfer,
-          shouldCancelTransfer: shouldCancelTransfer,
-          onPaused: onPaused,
-          onProgress: (progress) {
-            toUiSendPort.send({
-              'status': 'send_progress',
-              'fileId': fileId,
-              'progress': progress.clamp(0.0, 0.999),
-              'estimated': true,
-            });
-          },
-        );
-      } on core.TransferCancelled {
-        fileCancelled = true;
-        await core.sendSocketFrame(clientSocket, {
-          'type': 'file_end',
-          'fileId': fileId,
-          'cancelled': true,
-        });
-        await clientSocket.flush();
-        if (isLast) {
-          toUiSendPort.send({
-            'status': 'transfer_cancel_ready',
-            'fileId': fileId,
-          });
-        }
-      } on _SourceReadException catch (e) {
-        // 单个文件读取失败不影响整批：通知接收端丢弃这个文件的半截数据，
-        // 界面标记失败后继续下一个，不触发自动重试。
-        try {
-          await core.sendSocketFrame(clientSocket, {
-            'type': 'file_end',
-            'fileId': fileId,
-            'cancelled': true,
-          });
-          await clientSocket.flush();
-        } catch (_) {
-          // 连接已不可用时无需再通知接收端。
-        }
-        toUiSendPort.send({
-          'status': 'transfer_failed',
-          'fileId': fileId,
-          'message': e.toString(),
-        });
-        if (isLast) {
-          toUiSendPort.send({
-            'status': 'transfer_cancel_ready',
-            'fileId': fileId,
-          });
-        }
-        await entry.source.dispose();
-        continue;
-      }
-
-      if (!fileCancelled) {
-        await core.sendSocketFrame(clientSocket, {
-          'type': 'file_end',
-          'fileId': fileId,
-        });
-        await clientSocket.flush();
-      }
-
-      await entry.source.dispose();
-
+    while (pending.isNotEmpty) {
       if (shouldCancel()) {
         throw const core.TransferCancelled();
       }
+
+      // 先把已拒绝 / 已取消的文件移出待发队列：这些文件不再发送。
+      final dropped = [
+        for (final fileId in pending.keys)
+          if (shouldDeclineTransfer(fileId) || shouldCancelTransfer(fileId))
+            fileId,
+      ];
+      for (final fileId in dropped) {
+        final entry = pending.remove(fileId);
+        await entry?.source.dispose();
+        acceptedTransfers.remove(fileId);
+        declinedTransfers.remove(fileId);
+        remotelyCancelledTransfers.remove(fileId);
+      }
+      if (pending.isEmpty) {
+        break;
+      }
+
+      // 哪个文件先被批准就先发哪个，不要求整批一起放行。
+      String? readyId;
+      for (final fileId in pending.keys) {
+        if (shouldAcceptTransfer(fileId)) {
+          readyId = fileId;
+          break;
+        }
+      }
+      if (readyId == null) {
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+        continue;
+      }
+
+      final entry = pending.remove(readyId)!;
+      sentAny = true;
+      var outcome = _BatchEntryOutcome.completed;
+      try {
+        outcome = await _sendBatchEntry(
+          entry,
+          clientSocket,
+          toUiSendPort,
+          shouldCancel: shouldCancel,
+          shouldPauseTransfer: shouldPauseTransfer,
+          shouldCancelTransfer: shouldCancelTransfer,
+          resumeOffsetFor: resumeOffsetFor,
+          onPaused: onPaused,
+        );
+      } finally {
+        await entry.source.dispose();
+        acceptedTransfers.remove(readyId);
+        declinedTransfers.remove(readyId);
+        remotelyCancelledTransfers.remove(readyId);
+      }
+
+      if (pending.isEmpty &&
+          (outcome == _BatchEntryOutcome.cancelled ||
+              outcome == _BatchEntryOutcome.failed)) {
+        toUiSendPort.send({
+          'status': 'transfer_cancel_ready',
+          'fileId': readyId,
+        });
+      }
     }
 
-    return firstFileId;
+    return sentAny ? firstFileId : null;
   } catch (_) {
-    for (final entry in fileEntries) {
+    for (final entry in pending.values) {
       await entry.source.dispose();
     }
     rethrow;
   }
 }
+
+/// 发送批量请求里的一个文件，返回它是正常结束、被取消还是本地读取失败。
+Future<_BatchEntryOutcome> _sendBatchEntry(
+  _FileEntry entry,
+  dynamic clientSocket,
+  SendPort toUiSendPort, {
+  required bool Function() shouldCancel,
+  required bool Function(String fileId) shouldPauseTransfer,
+  required bool Function(String fileId) shouldCancelTransfer,
+  required int Function(String fileId) resumeOffsetFor,
+  Future<void> Function(String fileId)? onPaused,
+}) async {
+  final fileId = entry.header['uuid'] as String;
+  final fileSize = entry.header['size'] as int;
+  final startOffset = resumeOffsetFor(fileId).clamp(0, fileSize).toInt();
+
+  toUiSendPort.send({
+    'status': 'send_start',
+    'fileId': fileId,
+    'fileName': entry.header['name'],
+    'fileSize': fileSize,
+    'filePath': entry.filePath,
+    'resumeOffset': startOffset,
+    'pendingAcceptance': false,
+    'isBatch': true,
+  });
+
+  await core.sendSocketFrame(clientSocket, {
+    'type': 'file_start',
+    'uuid': fileId,
+    'name': entry.header['name'],
+    'size': fileSize,
+    'offset': startOffset,
+    'resumeKey': entry.resumeKey,
+  });
+
+  try {
+    await _sendFileSequentially(
+      fileId: fileId,
+      file: entry.source.file,
+      chunks: entry.source.chunks,
+      fileSize: fileSize,
+      startOffset: startOffset,
+      clientSocket: clientSocket,
+      shouldCancel: shouldCancel,
+      shouldPauseTransfer: shouldPauseTransfer,
+      shouldCancelTransfer: shouldCancelTransfer,
+      onPaused: onPaused,
+      onProgress: (progress) {
+        toUiSendPort.send({
+          'status': 'send_progress',
+          'fileId': fileId,
+          'progress': progress.clamp(0.0, 0.999),
+          'estimated': true,
+        });
+      },
+    );
+  } on _SourceReadException catch (e) {
+    // 单个文件读取失败不影响整批：通知接收端丢弃半截数据，标记失败后继续下一个。
+    try {
+      await core.sendSocketFrame(clientSocket, {
+        'type': 'file_end',
+        'fileId': fileId,
+        'cancelled': true,
+      });
+      await clientSocket.flush();
+    } catch (_) {
+      // 连接已不可用时无需再通知接收端。
+    }
+    toUiSendPort.send({
+      'status': 'transfer_failed',
+      'fileId': fileId,
+      'message': e.toString(),
+    });
+    return _BatchEntryOutcome.failed;
+  } on core.TransferCancelled {
+    try {
+      await core.sendSocketFrame(clientSocket, {
+        'type': 'file_end',
+        'fileId': fileId,
+        'cancelled': true,
+      });
+      await clientSocket.flush();
+    } catch (_) {
+      // 连接已不可用时无需再通知接收端。
+    }
+    toUiSendPort.send({'status': 'transfer_cancelled', 'fileId': fileId});
+    return _BatchEntryOutcome.cancelled;
+  }
+
+  await core.sendSocketFrame(clientSocket, {
+    'type': 'file_end',
+    'fileId': fileId,
+  });
+  await clientSocket.flush();
+  return _BatchEntryOutcome.completed;
+}
+
+enum _BatchEntryOutcome { completed, cancelled, failed }
 
 class _FileEntry {
   final _SendSource source;
@@ -1815,9 +1842,6 @@ void _handleSocketConnection(
               'resumeOffset': resumeOffset,
             });
           }
-          _batchFileIds
-            ..clear()
-            ..addAll(fileList.map((file) => file['fileId'] as String));
           toUiSendPort.send({
             'status': 'start',
             'files': fileList,
