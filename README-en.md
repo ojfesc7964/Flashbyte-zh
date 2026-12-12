@@ -23,7 +23,7 @@
 - **Local network only**: works without Wi-Fi access; a hotspot between two devices is enough.
 - **Lossless, no size limit**: raw bytes, any file type, any size.
 - **No external server**: connections are plain TCP inside your network.
-- **Batches and resume**: offer many files at once, accept or decline them together, pause / resume / cancel the whole batch, and continue interrupted files from the received offset.
+- **Batches and resume**: offer many files at once, accept or decline them together or one by one, pause / resume / cancel the whole batch, and continue interrupted files from the received offset.
 - **Several send sources**: files, folders, and clipboard text (the receiver writes it back to its clipboard); on desktop you can also drop files straight into the window.
 - **Auto receive**: accept incoming offers immediately without showing approval pages on either device.
 - **Chinese and English UI**: follow the system language, or pick 简体中文 / English.
@@ -33,7 +33,7 @@
 
 Flashbyte opens a plain TCP socket between two devices on the local network. Reading and writing happen in a dedicated isolate; the main UI isolate only handles widgets and progress, so the UI stays smooth during large transfers.
 
-Files travel as frames: an 8-byte header (metadata length, payload length) followed by JSON metadata and a binary payload. Metadata carries the commands (offer, accept, pause, progress, complete, ...) and the payload carries file chunks. A batch request lists every file in one metadata block, so the receiver approves the whole batch once.
+Files travel as frames: an 8-byte header (metadata length, payload length) followed by JSON metadata and a binary payload. Metadata carries the commands (offer, accept, pause, progress, complete, ...) and the payload carries file chunks. A batch request lists every file in one metadata block, so the receiver can approve the whole batch at once or accept files one by one.
 
 ## Downloads
 
