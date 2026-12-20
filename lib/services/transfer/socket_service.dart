@@ -305,7 +305,7 @@ class SocketService {
     _toIsolateSendPort!.send({
       'command': 'send_files',
       'filePaths': filePaths,
-      if (displayNames != null) 'displayNames': displayNames,
+      'displayNames': ?displayNames,
     });
   }
 
