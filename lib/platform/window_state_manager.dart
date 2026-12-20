@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flashbyte/app/app_settings.dart';
 import 'package:flashbyte/services/transfer/socket_service.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
@@ -59,14 +60,16 @@ class WindowStateManager with WindowListener {
       _initialized = true;
     });
 
-    // 传输服务收到对端发起的文件请求时会发布 start 消息，
-    // 窗口在最小化或后台时由该监听恢复到最前。
+    // 传输服务收到对端发起的文件请求时会发布 start 消息；
+    // 未开启自动接收时，窗口在最小化或后台由该监听恢复到最前。
     _incomingOfferSubscription = SocketService.instance.messageStream.listen(
       _handleIncomingOffer,
     );
   }
 
   /// 收到对端主动发起的文件传输时激活窗口，让接收确认界面立即可见。
+  ///
+  /// 开启自动接收时直接跳过，保持窗口原有的最小化或遮挡状态。
   void _handleIncomingOffer(Map<String, dynamic> message) {
     // 重放消息只用于分享页重建，不能再次把窗口拉到最前。
     if (message['replayed'] == true) {
@@ -74,6 +77,11 @@ class WindowStateManager with WindowListener {
     }
     final status = message['status'] ?? message['command'];
     if (status != 'start' || message['pendingAcceptance'] != true) {
+      return;
+    }
+    // 自动接收不需要用户在窗口里确认，不能因此恢复最小化的窗口、
+    // 把被遮挡的窗口置顶或抢走焦点。
+    if (_prefs?.getBool(AppSettings.autoReceiveKey) ?? false) {
       return;
     }
     unawaited(_activate());
