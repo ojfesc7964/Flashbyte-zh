@@ -638,8 +638,16 @@ void fileReceiverIsolate(List<Object> args) {
       return;
     } else if (command['command'] == 'send_files') {
       final filePaths = command['filePaths'] as List<dynamic>;
-      for (final path in filePaths) {
-        commandQueue.add({'command': 'send_file', 'filePath': path as String});
+      final displayNames = command['displayNames'];
+      for (var i = 0; i < filePaths.length; i++) {
+        final displayName = displayNames is List && i < displayNames.length
+            ? displayNames[i] as String?
+            : null;
+        commandQueue.add({
+          'command': 'send_file',
+          'filePath': filePaths[i] as String,
+          'displayName': ?displayName,
+        });
       }
       processCommandQueue();
       return;
