@@ -1268,13 +1268,12 @@ class _TcpChatPageState extends State<TcpChatPage> {
       if (!mounted || _leavingPage) {
         return;
       }
-      // 逐文件重新发起；连续的 send_file 会被引擎合并成一次批量请求。
-      for (final target in targets) {
-        SocketService.instance.sendFile(
-          target.path,
-          displayName: target.name,
-        );
-      }
+      // 续传必须作为一个批量请求重新发起：逐个 sendFile 会各自成为独立的
+      // 单文件请求，接收方只能逐一点击接收。
+      SocketService.instance.sendFiles(
+        [for (final target in targets) target.path],
+        displayNames: [for (final target in targets) target.name],
+      );
     });
   }
 
