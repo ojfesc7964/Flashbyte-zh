@@ -294,7 +294,10 @@ class SocketService {
     });
   }
 
-  void sendFiles(List<String> filePaths) {
+  /// 发送一组文件，隔离区会把它们作为一次批量请求发起。
+  ///
+  /// [displayNames] 与 [filePaths] 按下标一一对应，用于续传时保留原显示名。
+  void sendFiles(List<String> filePaths, {List<String>? displayNames}) {
     if (_toIsolateSendPort == null || filePaths.isEmpty) {
       return;
     }
@@ -302,6 +305,7 @@ class SocketService {
     _toIsolateSendPort!.send({
       'command': 'send_files',
       'filePaths': filePaths,
+      if (displayNames != null) 'displayNames': displayNames,
     });
   }
 
